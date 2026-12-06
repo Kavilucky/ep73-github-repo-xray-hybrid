@@ -1,0 +1,97 @@
+# Разбор чужого репозитория: n8n + Python + Ollama (qwen2.5-coder, bge-m3) + PostgreSQL с pgvector + Cloudflare Tunnel + Telegram
+# (эпизод 73, пример, на живом сервере не запускался). Теги образов закрепите после первого успешного запуска.
+name: repo-xray
+services:
+  postgres:
+    image: pgvector/pgvector:pg16                 # PostgreSQL 16 с расширением pgvector
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      TZ: ${TZ}
+      PGTZ: ${TZ}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  xray:
+    build:
+      context: .
+      dockerfile: xray.Dockerfile
+    restart: unless-stopped
+    mem_limit: 768m
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL                                       # порт наружу не публикуется
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}             # только для приватных репозиториев; токен виден лишь этому контейнеру
+      OLLAMA_URL: http://ollama:11434
+      MODEL: ${MODEL:-qwen2.5-coder:7b}
+      EMBED_MODEL: ${EMBED_MODEL:-bge-m3}
+      NUM_CTX: ${NUM_CTX:-8192}                   # задается явно: длинный вход иначе может быть обрезан
+      CHUNK_CHARS: ${CHUNK_CHARS:-3000}
+      MAX_CHUNKS: ${MAX_CHUNKS:-500}
+      MAX_ZIP_MB: ${MAX_ZIP_MB:-50}
+      MODEL_TIMEOUT: ${MODEL_TIMEOUT:-600}
+
+  ollama:
+    image: ollama/ollama:latest                   # после запуска: ollama pull qwen2.5-coder:7b и ollama pull bge-m3
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      xray:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB}
+      DB_POSTGRESDB_USER: ${POSTGRES_USER}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}   # задать один раз и не менять
+      N8N_HOST: ${HOST}
+      N8N_PROTOCOL: https
+      WEBHOOK_URL: https://${HOST}/
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"       # сценарий читает $env.BOT_TOKEN
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none       # тексты сообщений и результаты не остаются в истории выполнений
+      EXECUTIONS_DATA_SAVE_ON_ERROR: none
+      BOT_TOKEN: ${BOT_TOKEN}
+      GENERIC_TIMEZONE: ${TZ}
+      TZ: ${TZ}
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN}               # маршрут: ваш домен -> http://n8n:5678
+    depends_on:
+      - n8n
+    # Туннель доставляет вебхук Telegram без открытых портов. Редактор n8n закройте Cloudflare Access, пути /webhook/ оставьте доступными.
+    # Условия бесплатного Cloudflare Tunnel проверяйте на сайте Cloudflare.
+
+volumes:
+  pg_data:
+  n8n_data:
+  ollama_data:

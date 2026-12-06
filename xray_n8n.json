@@ -1,0 +1,402 @@
+{
+  "name": "ep73 Разбор чужого репозитория",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "telegram-trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Только личные чаты. Кто имеет право запускать разбор, проверяет база (таблица users).\nconst msg = $json.message;\nif (!msg || !msg.chat || msg.chat.type !== 'private') return [];\nconst chatId = msg.chat.id;\nconst text = String(msg.text || '');\n// /start показывает номер чата: его владелец добавляет в таблицу users\nif (text.startsWith('/start')) return [{ json: { type: 'start', chatId } }];\nconst m = /https:\\/\\/github\\.com\\/[A-Za-z0-9_.-]{1,100}\\/[A-Za-z0-9_.-]{1,100}(?:\\/tree\\/[A-Za-z0-9_.\\/-]{1,100})?/.exec(text);\nreturn m ? [{ json: { type: 'repo', chatId, url: m[0] } }] : [];"
+      },
+      "id": "route",
+      "name": "Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "if-repo-c",
+              "leftValue": "={{ $json.type }}",
+              "rightValue": "repo",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-repo",
+      "name": "Is Repo",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT start_job($1::bigint, $2::text) AS state;",
+        "options": {
+          "queryReplacement": "={{ [ $json.chatId, $json.url ] }}"
+        }
+      },
+      "id": "start-job",
+      "name": "Start Job",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        -80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "if-start-c",
+              "leftValue": "={{ $json.state.event || '' }}",
+              "rightValue": "started",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-started",
+      "name": "Is Started",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $json.state.chat_id, text: 'Принял ссылку. Разбираю репозиторий: дерево, граф импортов, нарезка по функциям, сверка README. Время зависит от железа и видеокарты, на слабом сервере это минуты и больше.' }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "notify-start",
+      "name": "Notify Start",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://xray:9000/analyze",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ url: $('Start Job').item.json.state.url, chat_id: $('Start Job').item.json.state.chat_id, job_id: $('Start Job').item.json.state.job_id }) }}",
+        "options": {
+          "timeout": 3600000
+        }
+      },
+      "id": "analyze",
+      "name": "Analyze",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -160
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT save_job($1::bigint, $2::jsonb) AS state;",
+        "options": {
+          "queryReplacement": "={{ [ $('Start Job').item.json.state.job_id, JSON.stringify($json.result || {}) ] }}"
+        }
+      },
+      "id": "save-job",
+      "name": "Save Job",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        -160
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Сообщения сервиса разбора. Если сервис не ответил, пользователь все равно получает сообщение.\nconst start = $('Start Job').item.json.state;\nconst got = ($('Analyze').item.json.messages) || [];\nif (got.length) return got.map((m) => ({ json: m }));\nreturn [{ json: { method: 'sendMessage', body: { chat_id: start.chat_id, text: 'Разбор не удался: сервис не ответил. Карты нет, попробуйте позже или проверьте журнал сервиса.' } } }];"
+      },
+      "id": "split-messages",
+      "name": "Split Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT say($1::bigint, 'Номер этого чата: ' || $1::text || E'\\nЕсли он в списке разрешенных, пришлите ссылку вида https://github.com/владелец/репозиторий.') AS state;",
+        "options": {
+          "queryReplacement": "={{ [ $json.chatId ] }}"
+        }
+      },
+      "id": "hello",
+      "name": "Hello",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        160
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ответы базы (отказ, прошлый разбор еще идет, номер чата) отдельными сообщениями Telegram.\nreturn ($json.state.replies || []).map((r) => ({ json: { method: 'sendMessage', body: { chat_id: r.chat_id, text: r.text } } }));"
+      },
+      "id": "split-replies",
+      "name": "Split Replies",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.BOT_TOKEN }}/{{ $json.method }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "send-message",
+      "name": "Send Message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Is Repo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Repo": {
+      "main": [
+        [
+          {
+            "node": "Start Job",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Hello",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start Job": {
+      "main": [
+        [
+          {
+            "node": "Is Started",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Started": {
+      "main": [
+        [
+          {
+            "node": "Notify Start",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Split Replies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Start": {
+      "main": [
+        [
+          {
+            "node": "Analyze",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze": {
+      "main": [
+        [
+          {
+            "node": "Save Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Job": {
+      "main": [
+        [
+          {
+            "node": "Split Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Messages": {
+      "main": [
+        [
+          {
+            "node": "Send Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hello": {
+      "main": [
+        [
+          {
+            "node": "Split Replies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Replies": {
+      "main": [
+        [
+          {
+            "node": "Send Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none"
+  }
+}
